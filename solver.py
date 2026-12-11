@@ -12,6 +12,7 @@ from pyatnashki.axis_proof import projection_bound
 from pyatnashki.polish import polish
 from pyatnashki.native_route import native_polish
 from pyatnashki.checkpoint import atomic_text
+from pyatnashki.full import require_full, solve_full
 from pyatnashki.solver import METHODS, solve
 
 
@@ -20,7 +21,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Optimize or verify a sliding-tile ORDER.")
     parser.add_argument("input", help="input file, or - for stdin")
     parser.add_argument("-o", "--output", type=Path, help="write result atomically to this file")
-    parser.add_argument("--seconds", type=float, default=3.0, help="search budget in seconds")
+    parser.add_argument("--seconds", type=float, default=3.0,
+                        help="search budget in seconds (after the first complete route with --full)")
+    parser.add_argument("--full", action="store_true",
+                        help="require the canonical board and minimize total move cost")
     parser.add_argument("--method", choices=METHODS, default="hybrid")
     parser.add_argument("--improve", action="store_true",
                         help="optimize using the input ORDER as a verified incumbent")
@@ -30,7 +34,7 @@ def main(argv=None):
                         help="extra route optimization budget per worker (Node.js 18+)")
     parser.add_argument("--workers", type=int, default=1, help="parallel hybrid search and polishing workers (1..32)")
     parser.add_argument("--route-exe", type=Path, help="use a compiled C++ worker for --polish-seconds")
-    parser.add_argument("--proof-seconds", type=float, default=0, help="extra axis proof budget")
+    parser.add_argument("--proof-seconds", type=float, default=0, help="extra proof budget")
     parser.add_argument("--max-nodes", type=int, default=170_000, help="exact-search state limit")
     parser.add_argument("--strict", action="store_true", help="reject unknown and duplicate blocks and lowercase keywords")
     args = parser.parse_args(argv)
@@ -46,12 +50,16 @@ def main(argv=None):
                 raise ValueError("workers must be in 1..32")
             incumbent = puzzle.order or ()
             puzzle = replace(puzzle, order=None)
-            solution = solve(puzzle, method=args.method, seconds=args.seconds,
-                             width=args.width, max_nodes=args.max_nodes, incumbent=incumbent,
-                             workers=args.workers, seed=args.seed)
+            settings = dict(method=args.method, seconds=args.seconds, width=args.width,
+                            max_nodes=args.max_nodes, incumbent=incumbent,
+                            workers=args.workers, seed=args.seed)
+            if args.full:
+                solution = solve_full(puzzle, proof_seconds=args.proof_seconds, **settings)
+            else:
+                solution = solve(puzzle, **settings)
             order = solution.order
             upper = solution.upper_bound
-            if args.proof_seconds and solution.score < upper:
+            if not args.full and args.proof_seconds and solution.score < upper:
                 upper = min(upper, projection_bound(puzzle, args.proof_seconds))
             if args.polish_seconds and solution.score < upper:
                 if args.route_exe:
@@ -61,15 +69,22 @@ def main(argv=None):
                     order = polish(puzzle, order, seconds=args.polish_seconds,
                                    workers=args.workers, seed=args.seed)
             result = replay(puzzle, order)
+            if args.full:
+                require_full(result)
             if result.score > upper:
                 raise RuntimeError("route exceeds the computed upper bound")
             data = format_result(puzzle, order, result, optimal=result.score == upper,
-                                 upper_bound=upper)
+                                 upper_bound=None if args.full else upper, full=args.full,
+                                 cost_lower_bound=(puzzle.k * (len(puzzle.board) - 1) - upper
+                                                   if args.full else None))
             print(f"search={args.method}, best={solution.method}, expanded={solution.expanded}, {solution.reason}",
                   file=sys.stderr)
         else:
             order = puzzle.order
-            data = format_result(puzzle, order, replay(puzzle, order))
+            result = replay(puzzle, order)
+            if args.full:
+                require_full(result)
+            data = format_result(puzzle, order, result, full=args.full)
         if args.output is None:
             sys.stdout.buffer.write(data.encode("utf-8"))
         else:

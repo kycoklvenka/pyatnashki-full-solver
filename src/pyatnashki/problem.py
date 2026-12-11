@@ -1,6 +1,7 @@
 """Input format, result serialization and independent physical replay."""
 
 from dataclasses import dataclass
+from io import StringIO
 import re
 
 DIRECTIONS = "UDLR"
@@ -190,19 +191,31 @@ def replay(puzzle, order):
     return Replay(tuple(board), placed, cost, puzzle.k * placed - cost, tuple(counts))
 
 
-def format_result(puzzle, order, result=None, *, optimal=None, upper_bound=None):
+def format_result(puzzle, order, result=None, *, optimal=None, upper_bound=None,
+                  full=False, cost_lower_bound=None):
     lines = ["DATA", f"SIZE {puzzle.rows} {puzzle.cols}"]
     for i in range(0, len(puzzle.board), puzzle.cols):
         lines.append(" ".join(str(tile) if tile else "="
                               for tile in puzzle.board[i:i + puzzle.cols]))
     lines.extend(("/", "SCORE", f"{puzzle.k} /", "COST",
                   " ".join(map(str, puzzle.costs)) + " /"))
+    output = StringIO()
+    output.write("\n".join(lines) + "\n")
     if order is not None:
-        lines.extend(("ORDER", *(f"{t} {DIRECTIONS[d]}" for t, d in order), "/"))
+        output.write("ORDER\n")
+        output.writelines(f"{t} {DIRECTIONS[d]}\n" for t, d in order)
+        output.write("/\n")
+    lines = []
     if result is not None:
         lines.append(f"-- F = {result.score}, P = {result.placed}, cost = {result.cost}, moves = {len(order)}")
+    if full:
+        lines.append("-- OBJECTIVE FULL")
     if optimal is not None:
         lines.append(f"-- OPTIMALITY {'PROVEN' if optimal else 'NOT_CLAIMED'}")
     if upper_bound is not None:
         lines.append(f"-- UPPER_BOUND {upper_bound}")
-    return "\n".join(lines) + "\n"
+    if cost_lower_bound is not None:
+        lines.append(f"-- COST_LOWER_BOUND {cost_lower_bound}")
+    if lines:
+        output.write("\n".join(lines) + "\n")
+    return output.getvalue()

@@ -16,6 +16,15 @@ from pyatnashki.full import require_full, solve_full
 from pyatnashki.solver import METHODS, solve
 
 
+def _full_result(puzzle, order, bound):
+    result = require_full(replay(puzzle, order))
+    if result.score > bound:
+        raise RuntimeError("route exceeds the computed upper bound")
+    floor = puzzle.k * (len(puzzle.board) - 1) - bound
+    return format_result(puzzle, order, result, optimal=result.score == bound, full=True,
+                         cost_lower_bound=floor)
+
+
 def main(argv=None):
     sys.set_int_max_str_digits(0)
     parser = argparse.ArgumentParser(description="Optimize or verify a sliding-tile ORDER.")
@@ -25,6 +34,8 @@ def main(argv=None):
                         help="search budget in seconds (after the first complete route with --full)")
     parser.add_argument("--full", action="store_true",
                         help="require the canonical board and minimize total move cost")
+    parser.add_argument("--checkpoint", type=Path,
+                        help="atomically save the first and improving --full routes during search")
     parser.add_argument("--method", choices=METHODS, default="hybrid")
     parser.add_argument("--improve", action="store_true",
                         help="optimize using the input ORDER as a verified incumbent")
@@ -41,6 +52,8 @@ def main(argv=None):
     try:
         raw = sys.stdin.buffer.read() if args.input == "-" else Path(args.input).read_bytes()
         puzzle = parse(raw, strict=args.strict)
+        if args.checkpoint and (not args.full or (puzzle.order is not None and not args.improve)):
+            raise ValueError("--checkpoint requires a --full search or --full --improve")
         for warning in puzzle.warnings:
             print(f"WARNING: {warning}", file=sys.stderr)
         if puzzle.order is None or args.improve:
@@ -54,7 +67,12 @@ def main(argv=None):
                             max_nodes=args.max_nodes, incumbent=incumbent,
                             workers=args.workers, seed=args.seed)
             if args.full:
-                solution = solve_full(puzzle, proof_seconds=args.proof_seconds, **settings)
+                def checkpoint(solution):
+                    atomic_text(args.checkpoint, _full_result(puzzle, solution.order,
+                                                              solution.upper_bound))
+                solution = solve_full(puzzle, proof_seconds=args.proof_seconds,
+                                      on_improvement=checkpoint if args.checkpoint else None,
+                                      **settings)
             else:
                 solution = solve(puzzle, **settings)
             order = solution.order
@@ -63,20 +81,24 @@ def main(argv=None):
                 upper = min(upper, projection_bound(puzzle, args.proof_seconds))
             if args.polish_seconds and solution.score < upper:
                 if args.route_exe:
+                    def save_polished(order):
+                        atomic_text(args.checkpoint, _full_result(puzzle, order, upper))
                     order = native_polish(puzzle, order, args.route_exe, args.polish_seconds,
-                                          args.workers, args.seed)
+                                          args.workers, args.seed,
+                                          on_improvement=save_polished if args.checkpoint else None)
                 else:
                     order = polish(puzzle, order, seconds=args.polish_seconds,
                                    workers=args.workers, seed=args.seed)
-            result = replay(puzzle, order)
             if args.full:
-                require_full(result)
-            if result.score > upper:
-                raise RuntimeError("route exceeds the computed upper bound")
-            data = format_result(puzzle, order, result, optimal=result.score == upper,
-                                 upper_bound=None if args.full else upper, full=args.full,
-                                 cost_lower_bound=(puzzle.k * (len(puzzle.board) - 1) - upper
-                                                   if args.full else None))
+                data = _full_result(puzzle, order, upper)
+                if args.checkpoint and args.checkpoint != args.output:
+                    atomic_text(args.checkpoint, data)
+            else:
+                result = replay(puzzle, order)
+                if result.score > upper:
+                    raise RuntimeError("route exceeds the computed upper bound")
+                data = format_result(puzzle, order, result, optimal=result.score == upper,
+                                     upper_bound=upper)
             print(f"search={args.method}, best={solution.method}, expanded={solution.expanded}, {solution.reason}",
                   file=sys.stderr)
         else:

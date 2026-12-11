@@ -70,19 +70,24 @@ def axis_steps(puzzle, vertical, deadline):
     return threshold
 
 
+def projection_full_cost_bound(puzzle, grid, seconds):
+    start = perf_counter()
+    full_cost = 0
+    blank = puzzle.board.index(0)
+    for i, vertical in enumerate((True, False)):
+        moves = axis_steps(puzzle, vertical, start + (i + 1) * seconds / 2)
+        # Net tile motion is minus the blank's displacement on this axis.
+        net = grid.coordinates[blank][i] - grid.coordinates[-1][i]
+        positive = (moves + net) // 2
+        full_cost += positive * puzzle.costs[2*i+1] + (moves-positive) * puzzle.costs[2*i]
+    return full_cost
+
+
 def projection_bound(puzzle, seconds):
     grid = Grid(puzzle)
     simpler = grid.score_bound(puzzle.board)
     if seconds <= 0 or not goal_reachable(puzzle.board, grid):
         return simpler
-    start = perf_counter()
-    full_cost = 0
-    for i, vertical in enumerate((True, False)):
-        moves = axis_steps(puzzle, vertical, start + (i + 1) * seconds / 2)
-        # Net tile motion is minus the blank's displacement on this axis.
-        net = (grid.coordinates[puzzle.board.index(0)][i]
-               - grid.coordinates[-1][i])
-        positive = (moves + net) // 2
-        full_cost += positive * puzzle.costs[2*i+1] + (moves-positive) * puzzle.costs[2*i]
+    full_cost = projection_full_cost_bound(puzzle, grid, seconds)
     return min(simpler, max(grid.partial_bound(puzzle.board),
                             puzzle.k * (grid.n - 1) - full_cost))

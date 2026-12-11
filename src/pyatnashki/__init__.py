@@ -1,1 +1,1 @@
-"""Profit optimization for sliding tiles."""
+"""Profit optimization and minimum-cost complete routes for sliding tiles."""

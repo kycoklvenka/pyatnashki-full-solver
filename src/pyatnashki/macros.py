@@ -12,12 +12,17 @@ class OutOfTime(Exception):
 
 
 class Route:
-    def __init__(self, puzzle, grid, deadline, *, protect=0, guided=0, detours=True):
+    def __init__(self, puzzle, grid, deadline, *, protect=0, guided=0, detours=True,
+                 full=False, vertical_first=True):
         self.grid = grid
         self.deadline = deadline
         self.protect = protect
         self.guided = guided
         self.detours = detours
+        self.full = full
+        self.vertical_first = vertical_first
+        self.move_labels = (tuple(tuple((tile, d) for d in range(4)) for tile in range(grid.n))
+                            if full else None)
         self.board = list(puzzle.board)
         self.position = [0] * grid.n
         for cell, tile in enumerate(self.board):
@@ -26,7 +31,7 @@ class Route:
         self.cost = 0
         self.moves = []
         self.sources = []
-        self.best_score = self.score
+        self.best_score = self.score if not full or self.placed == grid.n - 1 else None
         self.best_length = 0
         self.best_route = ()
         self.operations = 0
@@ -47,9 +52,11 @@ class Route:
         self.cost += self.grid.costs[direction]
         self.board[blank], self.board[source] = tile, 0
         self.position[0], self.position[tile] = source, blank
-        self.moves.append((tile, direction))
+        move = self.move_labels[tile][direction] if self.full else (tile, direction)
+        self.moves.append(move)
         self.sources.append(blank)
-        if remember and self.score > self.best_score:
+        if (remember and (not self.full or self.placed == self.grid.n - 1)
+                and (self.best_score is None or self.score > self.best_score)):
             self.best_score = self.score
             self.best_length = len(self.moves)
 
@@ -64,6 +71,8 @@ class Route:
             self.cost -= self.grid.costs[direction]
 
     def solution(self, upper_bound, reason, method):
+        if self.best_score is None:
+            return None
         best = tuple(self.moves[:self.best_length]) if self.best_length else self.best_route
         return Solution(best, self.best_score, upper_bound, reason, method, self.operations)
 
@@ -92,7 +101,7 @@ class Route:
         if end in forbidden or start in forbidden:
             return None
         grid = self.grid
-        direct = [trail for axis in (True, False)
+        direct = [trail for axis in (self.vertical_first, not self.vertical_first)
                   if (trail := self.straight(start, end, forbidden, axis)) is not None]
         if self.detours and blank and not direct:
             # Most pushes along a line require walking around the tile.
@@ -110,6 +119,9 @@ class Route:
                         direct.append([side, *middle, end])
         if direct:
             if not blank or not self.protect:
+                if (blank and self.full and self.guided
+                        and len(direct) > 1 and direct[0] != direct[1]):
+                    return min(direct, key=lambda trail: self.approach_rank(start, trail))
                 return direct[0]
             direct.sort(key=lambda trail: sum(self.board[i] == i + 1 for i in trail))
             if all(self.board[i] != i + 1 for i in direct[0]):
@@ -223,6 +235,17 @@ class Route:
         return self.projected((tile,), (target,), set(range(grid.n)) - locked,
                               remember=remember)
 
+    def approach_rank(self, hole, trail):
+        price = damage = 0
+        grid = self.grid
+        distance = grid.distance if self.full else grid.taxicab
+        for source in trail:
+            tile = self.board[source]
+            price += grid.costs[grid.direction[hole][source]]
+            damage += distance(hole, tile - 1) - distance(source, tile - 1)
+            hole = source
+        return price + len(trail) + self.guided * damage
+
     def advance(self, tile, target, locked, remember):
         """Choose the push direction using the actual approach of the blank."""
         grid = self.grid
@@ -239,15 +262,7 @@ class Route:
                     trail = self.walk(hole, nxt, locked, blank=True)
                     if trail is None:
                         continue
-                    price = grid.costs[push ^ 1]
-                    damage = 0
-                    blank = hole
-                    for source in trail:
-                        moved = self.board[source]
-                        price += grid.costs[grid.direction[blank][source]]
-                        damage += grid.taxicab(blank, moved - 1) - grid.taxicab(source, moved - 1)
-                        blank = source
-                    rank = (price + len(trail) + self.guided * damage, len(trail), nxt)
+                    rank = (grid.costs[push ^ 1] + self.approach_rank(hole, trail), len(trail), nxt)
                     if choice is None or rank < choice[0]:
                         choice = rank, trail
             finally:
@@ -260,11 +275,15 @@ class Route:
 
 
 def construct(puzzle, grid, deadline, *, axis=False, protect=0, upper_bound=None,
-              guided=0, detours=True):
+              guided=0, detours=True, full=False, vertical_first=True):
     """Fix one border at a time and plan the last pair in a 2×3 rectangle."""
-    route = Route(puzzle, grid, deadline, protect=protect, guided=guided, detours=detours)
-    bound = grid.score_bound(puzzle.board) if upper_bound is None else upper_bound
-    if route.score == bound:
+    route = Route(puzzle, grid, deadline, protect=protect, guided=guided, detours=detours,
+                  full=full, vertical_first=vertical_first)
+    bound = upper_bound
+    if bound is None:
+        bound = (grid.k * (grid.n - 1) - grid.full_cost_bound(puzzle.board)
+                 if full else grid.score_bound(puzzle.board))
+    if route.best_score == bound:
         return route.solution(bound, "root bound", "construct")
     locked = set()
     top = left = 0
@@ -295,17 +314,33 @@ def construct(puzzle, grid, deadline, *, axis=False, protect=0, upper_bound=None
         # Stage the pair in the final column and seal it with two moves.
         checkpoint = len(route.moves)
         below_goal2 = index(r + 1, width - 1, row_axis)
-        if (route.put(tile1, goal2, locked, remember=True)
-                and route.put(tile2, below_goal2, locked | {goal2}, remember=True)):
-            approach = route.walk(route.position[0], goal1,
-                                  locked | {goal2, below_goal2}, blank=True)
-            if approach is not None:
-                for source in approach:
-                    route.step(source)
-                route.step(goal2)
-                route.step(below_goal2)
-                locked.update((goal1, goal2))
-                return True
+        if route.put(tile1, goal2, locked, remember=True):
+            below_goal1 = index(r + 1, width - 2, row_axis)
+            # With goal2 blocked, goal1 is a leaf. In these two cases
+            # moving tile2 must temporarily move tile1 as well.
+            if full and (route.position[tile2] == goal1
+                         or (route.position[0] == goal1
+                             and route.position[tile2] == below_goal1)):
+                if route.position[0] not in strip:
+                    trail = route.walk(route.position[0], below_goal1, locked | {goal2, goal1},
+                                       blank=True)
+                    if trail is None:
+                        raise RuntimeError("blank cannot enter the free border strip")
+                    for source in trail:
+                        route.step(source)
+                if route.projected((tile1, tile2), (goal1, goal2), strip, remember=True):
+                    locked.update((goal1, goal2))
+                    return True
+            elif route.put(tile2, below_goal2, locked | {goal2}, remember=True):
+                approach = route.walk(route.position[0], goal1,
+                                      locked | {goal2, below_goal2}, blank=True)
+                if approach is not None:
+                    for source in approach:
+                        route.step(source)
+                    route.step(goal2)
+                    route.step(below_goal2)
+                    locked.update((goal1, goal2))
+                    return True
         if route.best_length > checkpoint:
             route.best_route = tuple(route.moves[:route.best_length])
             route.best_length = 0
@@ -335,7 +370,7 @@ def construct(puzzle, grid, deadline, *, axis=False, protect=0, upper_bound=None
         return True
 
     try:
-        while route.best_score < bound and (rows - top > 2 or cols - left > 2):
+        while route.best_score != bound and (rows - top > 2 or cols - left > 2):
             route.check()
             more_rows, more_cols = rows - top > 2, cols - left > 2
             row_axis = more_rows and (not more_cols or axis)
@@ -346,7 +381,7 @@ def construct(puzzle, grid, deadline, *, axis=False, protect=0, upper_bound=None
             else:
                 left += 1
             axis = not axis
-        if route.best_score < bound:
+        if route.best_score != bound:
             tail = {r * cols + c for r in range(top, rows) for c in range(left, cols)}
             # Exactly one legal cycle in the residual 2×2. Evaluate both paths
             # since the move costs in opposite directions can differ.

@@ -37,13 +37,15 @@ def walking_table(lines, slots):
     return distance, increment
 
 
-def ida(puzzle, grid, deadline):
+def ida(puzzle, grid, deadline, *, full_incumbent=None, max_states=250_000):
     """Use symmetric edge weights after removing the fixed goal potential."""
     root = puzzle.board
+    full = full_incumbent is not None
+    reward = puzzle.k * (grid.n - 1)
     blank0 = root.index(0)
-    root_bound = grid.score_bound(root)
-    best = puzzle.k * initial_placed(root)
-    saved = ()
+    root_bound = reward - grid.full_cost_bound(root) if full else grid.score_bound(root)
+    best = full_incumbent.score if full else puzzle.k * initial_placed(root)
+    saved = full_incumbent.order if full else ()
     method = "ida"
     vertical = puzzle.costs[0] + puzzle.costs[1]
     horizontal = puzzle.costs[2] + puzzle.costs[3]
@@ -120,7 +122,11 @@ def ida(puzzle, grid, deadline):
     # and the symmetric axis price is independent of the route.
     offset = (2 * sum(grid.tile_distance(t, i) for i, t in enumerate(root) if t)
               - sum(distance[t][i] for i, t in enumerate(root) if t))
-    partial = grid.partial_bound(root)
+    partial = None if full else grid.partial_bound(root)
+
+    def score_bound(full_cost):
+        full_score = reward - full_cost
+        return min(root_bound, full_score if full else max(full_score, partial))
 
     def dfs(blank, previous, placed, paid, g, h, rv, cv):
         nonlocal visited, best, saved, following
@@ -128,7 +134,7 @@ def ida(puzzle, grid, deadline):
         if visited % 64 == 0 and perf_counter() >= deadline:
             raise _Timeout
         profit = puzzle.k * placed - paid
-        if profit > best:
+        if (not full or placed == grid.n - 1) and profit > best:
             best, saved = profit, tuple(route)
         lower = g + lower_bound(h, rv, cv)
         if lower > threshold:
@@ -140,7 +146,7 @@ def ida(puzzle, grid, deadline):
         state = bytes(board)
         if state in seen and g >= seen[state]:
             return None
-        if len(seen) < 250_000:
+        if len(seen) < max_states:
             seen[state] = g
         if len(route) >= 120:
             raise _Timeout
@@ -176,13 +182,15 @@ def ida(puzzle, grid, deadline):
     reason = "full-goal frontier exhausted"
     try:
         while perf_counter() < deadline:
+            floor = (threshold + offset + 1) // 2
+            if full and reward - floor <= best:
+                return Solution(saved, best, best, "minimum full-goal cost proven", method, visited)
             following = None
             seen = {}
             price = dfs(blank0, -1, initial_placed(root), 0, 0, h0, row_key, col_key)
             if price is not None:
-                full_score = puzzle.k * (grid.n - 1) - price
-                bound = min(root_bound, max(full_score, partial))
-                return Solution(saved, best, bound, "minimum full-goal cost proven", method, visited)
+                return Solution(saved, best, score_bound(price), "minimum full-goal cost proven",
+                                method, visited)
             if following is None:
                 break
             threshold = following
@@ -191,5 +199,4 @@ def ida(puzzle, grid, deadline):
     except _Timeout:
         reason = "time or depth limit"
     full_cost_floor = (threshold + offset + 1) // 2
-    bound = min(root_bound, max(partial, puzzle.k * (grid.n - 1) - full_cost_floor))
-    return Solution(saved, best, bound, reason, method, visited)
+    return Solution(saved, best, score_bound(full_cost_floor), reason, method, visited)

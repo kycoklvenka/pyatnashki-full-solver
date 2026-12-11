@@ -6,13 +6,15 @@ from time import perf_counter
 from .search import Solution, goal_reachable, initial_placed, path, swapped
 
 
-def bridge(puzzle, grid, deadline, *, width=320, weight=3):
+def bridge(puzzle, grid, deadline, *, width=320, weight=3, full_incumbent=None):
     start = bytes(puzzle.board)
     goal = bytes((*range(1, grid.n), 0))
     k = grid.k
-    bound = grid.score_bound(start)
+    full = full_incumbent is not None
+    bound = full_incumbent.upper_bound if full else grid.score_bound(start)
     start_p = initial_placed(start)
-    best_score, best_moves = k * start_p, ()
+    best_score, best_moves = ((full_incumbent.score, full_incumbent.order) if full
+                              else (k * start_p, ()))
     if not goal_reachable(start, grid):
         return Solution((), best_score, bound, "full goal unreachable", "bridge")
     where = [0] * grid.n
@@ -57,7 +59,7 @@ def bridge(puzzle, grid, deadline, *, width=320, weight=3):
                     continue
                 np = placed + (tile == blank + 1) - (tile == source + 1)
                 new_trace = (trace, (tile, cost_direction))
-                if not backward and k * np - g > best_score:
+                if not backward and (not full or child == goal) and k * np - g > best_score:
                     best_score, best_moves = k * np - g, path(new_trace)
                 other = seen[1-side].get(child)
                 if other is not None:
@@ -73,7 +75,7 @@ def bridge(puzzle, grid, deadline, *, width=320, weight=3):
                     next_layer[child] = (rank, (child, source, g, nh, np, new_trace))
         frontiers[side] = [state for _, state in nsmallest(width, next_layer.values(), key=lambda x: x[0])]
         seen[side].update((s[0], (s[2], s[5])) for s in frontiers[side])
-        if best_score >= k * (grid.n - 2) and depth - last_join > 36:
+        if (last_join if full else best_score >= k * (grid.n - 2)) and depth - last_join > 36:
             reason = "joined and stalled"
             break
         if len(seen[side]) > 90_000:

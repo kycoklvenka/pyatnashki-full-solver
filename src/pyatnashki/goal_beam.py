@@ -7,15 +7,18 @@ from time import perf_counter
 from .search import Solution, goal_reachable, initial_placed, path, swapped
 
 
-def goal_beam(puzzle, grid, deadline, *, width, variant=0):
+def goal_beam(puzzle, grid, deadline, *, width, variant=0, full_incumbent=None):
     root = bytes(puzzle.board)
-    bound = grid.score_bound(root)
+    full = full_incumbent is not None
+    bound = full_incumbent.upper_bound if full else grid.score_bound(root)
     placed = initial_placed(root)
-    best, saved = grid.k * placed, None
+    best = full_incumbent.score if full else grid.k * placed
+    saved = None
     expanded = 0
 
     def result(reason):
-        return Solution(path(saved), best, bound, reason, "goal-beam", expanded)
+        order = full_incumbent.order if full and saved is None else path(saved)
+        return Solution(order, best, bound, reason, "goal-beam", expanded)
 
     weights = (1 + sum(grid.costs[:2]), 1 + sum(grid.costs[2:]))
     unit = min(weights)
@@ -88,7 +91,7 @@ def goal_beam(puzzle, grid, deadline, *, width, variant=0):
                 np = placed + (tile == hole + 1) - (tile == source + 1)
                 child_trace = trace, (tile, direction)
                 score = grid.k * np - cost
-                if score > best:
+                if (not full or np == grid.n - 1) and score > best:
                     best, saved = score, child_trace
                     if best == bound:
                         return result("bound matched")
@@ -98,7 +101,9 @@ def goal_beam(puzzle, grid, deadline, *, width, variant=0):
                 if line == coords[hole][axis] or line == coords[source][axis]:
                     nh += conflict(child, axis, line) - conflict(board, axis, line)
                 if nh == 0:
-                    return result("reached target")
+                    if not full:
+                        return result("reached target")
+                    continue
                 # The score of a prefix and the guide to a distant finish
                 # use different units. K must not drown out tile travel.
                 rank = (4 * nh - bias * unit * np + cost, nh, -np)

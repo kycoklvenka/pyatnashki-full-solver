@@ -197,8 +197,11 @@ def format_result(puzzle, order, result=None, *, optimal=None, upper_bound=None,
     for i in range(0, len(puzzle.board), puzzle.cols):
         lines.append(" ".join(str(tile) if tile else "="
                               for tile in puzzle.board[i:i + puzzle.cols]))
-    lines.extend(("/", "SCORE", f"{puzzle.k} /", "COST",
-                  " ".join(map(str, puzzle.costs)) + " /"))
+    lines.append("/")
+    # The 2026 full-goal file format only needs DATA, COST and ORDER.
+    if not full or puzzle.k != 100:
+        lines.extend(("SCORE", f"{puzzle.k} /"))
+    lines.extend(("COST", " ".join(map(str, puzzle.costs)) + " /"))
     output = StringIO()
     output.write("\n".join(lines) + "\n")
     if order is not None:

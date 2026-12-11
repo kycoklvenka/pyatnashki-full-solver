@@ -56,6 +56,10 @@ def directions_to_order(puzzle, directions):
     board = list(puzzle.board)
     hole = board.index(0)
     order = []
+    # Share move tuples for repeated tile/direction combinations on long routes.
+    labels = None
+    if isinstance(directions, str) and len(directions) > 4 * len(board):
+        labels = tuple(tuple((t, d) for d in range(4)) for t in range(len(board)))
     for code in directions:
         d = "UDLR".index(code)
         r, c = divmod(hole, puzzle.cols)
@@ -64,7 +68,7 @@ def directions_to_order(puzzle, directions):
         if not (0 <= r < puzzle.rows and 0 <= c < puzzle.cols):
             raise ValueError("worker step leaves the board")
         source = r*puzzle.cols+c
-        order.append((board[source], d))
+        order.append(labels[board[source]][d] if labels else (board[source], d))
         board[hole], board[source] = board[source], 0
         hole = source
     return tuple(order)

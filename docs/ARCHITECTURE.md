@@ -10,6 +10,7 @@
 | Выбор методов, бюджет, объединение оценок | [пакетный solver.py](../src/pyatnashki/solver.py) |
 | Одноходовый и точный поиск, достижимость и базовые границы | [search.py](../src/pyatnashki/search.py), [ida.py](../src/pyatnashki/ida.py), [axis_proof.py](../src/pyatnashki/axis_proof.py) |
 | Обязательная полная сборка, улучшение и границы цены | [full.py](../src/pyatnashki/full.py), [macros.py](../src/pyatnashki/macros.py), [local_route.py](../src/pyatnashki/local_route.py) |
+| Ускорение полной сборки | [turbo.py](../src/pyatnashki/turbo.py), [layers.cpp](../scripts/native/layers.cpp), [threshold.c](../scripts/native/threshold.c) |
 | Построение маршрута и поиск по лучу | [macros.py](../src/pyatnashki/macros.py), [bridge.py](../src/pyatnashki/bridge.py), [goal_beam.py](../src/pyatnashki/goal_beam.py) |
 | Улучшение уже найденного маршрута | [fusion.py](../src/pyatnashki/fusion.py), [repair.py](../src/pyatnashki/repair.py), [polish.py](../src/pyatnashki/polish.py), [native_route.py](../src/pyatnashki/native_route.py) |
 | Рекорды, идентичность поля, запись и блокировка | [records.py](../scripts/records.py), [checkpoint.py](../src/pyatnashki/checkpoint.py) |

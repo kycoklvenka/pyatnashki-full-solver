@@ -34,6 +34,8 @@ def main(argv=None):
                         help="search budget in seconds (after the first complete route with --full)")
     parser.add_argument("--full", action="store_true",
                         help="require the canonical board and minimize total move cost")
+    parser.add_argument("--turbo", action="store_true",
+                        help="compile and run native search inside the --full hybrid budget")
     parser.add_argument("--checkpoint", type=Path,
                         help="atomically save the first and improving --full routes during search")
     parser.add_argument("--method", choices=METHODS, default="hybrid")
@@ -52,6 +54,8 @@ def main(argv=None):
     try:
         raw = sys.stdin.buffer.read() if args.input == "-" else Path(args.input).read_bytes()
         puzzle = parse(raw, strict=args.strict)
+        if args.turbo and (not args.full or args.method != "hybrid"):
+            raise ValueError("--turbo requires --full and --method hybrid")
         if args.checkpoint and (not args.full or (puzzle.order is not None and not args.improve)):
             raise ValueError("--checkpoint requires a --full search or --full --improve")
         for warning in puzzle.warnings:
@@ -70,7 +74,7 @@ def main(argv=None):
                 def checkpoint(solution):
                     atomic_text(args.checkpoint, _full_result(puzzle, solution.order,
                                                               solution.upper_bound))
-                solution = solve_full(puzzle, proof_seconds=args.proof_seconds,
+                solution = solve_full(puzzle, proof_seconds=args.proof_seconds, turbo=args.turbo,
                                       on_improvement=checkpoint if args.checkpoint else None,
                                       **settings)
             else:

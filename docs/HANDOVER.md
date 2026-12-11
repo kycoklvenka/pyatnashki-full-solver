@@ -1,5 +1,13 @@
 # Передача работы
 
+## 2026-12-12 — нативный поиск
+
+Ветка `codex/terrain-search` продолжает `b12148f`. Запуск из корня проекта `python3 solver.py input.txt --full --turbo --seconds 1080 --workers 4 --checkpoint best.txt -o result.txt`. Сверка `python3 solver.py result.txt --full -o verified.txt`. Добавьте `--improve`, если вход уже содержит маршрут. Точный пороговый поиск, генерация кандидатов и тестовый запуск описаны в [TURBO](TURBO.md). Следующая проверка — TASK-20261212-01. Риск — ISSUE-20261212-01.
+
+## 2026-12-11 — большие поля
+
+Локальная ветка `codex/large-field-tests` основана на подтверждённом опубликованном `18f3d9f`. Запуск набора `python scripts/test_large_full.py --out runs/large-validation --workers 2 --seconds 6 --large-seconds 20`. Сохранённые в `orders/` маршруты можно отдельно проверить через `python solver.py FILE --full`. Для конкретного теста используйте `--case NAME`. Следующая цель оптимизации проверяется на «змейке» 73×100 с известным минимумом 33 057. [Протокол](TEST_RESULTS.md#test-20261211-03--проверка-больших-полей).
+
 ## 2026-12-11 — версия для соревнования
 
 На поле отводится до 20 минут. Рабочая команда `python solver.py input.txt --full --seconds 1080 --workers 4 --checkpoint best.txt -o result.txt`. При прерывании проверяйте `python solver.py best.txt --full`. Для продолжения от полного ORDER используйте `--improve`. [Команды](../README.md#запуск-с-лимитом-20-минут).

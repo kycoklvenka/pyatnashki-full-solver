@@ -7,7 +7,8 @@ from time import perf_counter
 from .search import Solution, goal_reachable, initial_placed, path, swapped
 
 
-def goal_beam(puzzle, grid, deadline, *, width, variant=0, full_incumbent=None):
+def goal_beam(puzzle, grid, deadline, *, width, variant=0, full_incumbent=None,
+              prefixes=None):
     root = bytes(puzzle.board)
     full = full_incumbent is not None
     bound = full_incumbent.upper_bound if full else grid.score_bound(root)
@@ -65,6 +66,7 @@ def goal_beam(puzzle, grid, deadline, *, width, variant=0, full_incumbent=None):
              for line in range(count))
     blank = root.index(0)
     frontier = [(root, blank, -1, 0, h, placed, None)]
+    next_prefix = h * 9 // 10
     # A bounded history avoids loops on large boards. Forgetting a state
     # only affects search quality; this beam never certifies pruned states.
     seen = {root: 0}
@@ -111,6 +113,11 @@ def goal_beam(puzzle, grid, deadline, *, width, variant=0, full_incumbent=None):
         if not candidates:
             break
         frontier = [node for _, node in nsmallest(width, candidates.values(), key=lambda x: x[0])]
+        if prefixes is not None:
+            board, _, _, cost, remaining, _, trace = min(frontier, key=lambda x: (x[4], x[3]))
+            if remaining <= next_prefix:
+                prefixes.append((board, cost, trace))
+                next_prefix = remaining * 9 // 10
         if len(seen) > max(1024, 80 * width):
             seen.clear()
         seen.update((node[0], node[3]) for node in frontier)

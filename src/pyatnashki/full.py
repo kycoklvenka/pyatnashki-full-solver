@@ -1,6 +1,6 @@
 """Find a complete route, then search for lower-cost complete routes."""
 
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from heapq import heappop, heappush
 from itertools import count
@@ -11,6 +11,7 @@ from .axis_proof import projection_full_cost_bound
 from .bridge import bridge
 from .goal_beam import goal_beam
 from .ida import ida
+from .local_route import shorten_rectangles
 from .macros import construct
 from .problem import PuzzleError, replay
 from .repair import repair
@@ -97,7 +98,74 @@ def _quality(candidate):
     return candidate.score, -len(candidate.order)
 
 
-def _improve(puzzle, best, method, seconds, proof_seconds, width, max_nodes, seed):
+def _construct_variant(puzzle, grid, deadline, bound, variant):
+    """Vary the fixed border and optionally finish at a different corner first."""
+    schedule = (1, 1, 3, 8)
+    options = dict(axis=bool(variant & 1), guided=1 + (variant // 2) % 3,
+                   vertical_first=not bool(variant & 2), border_run=schedule[(variant // 4) % 4],
+                   lookahead=variant % 4 < 2, both_ends=bool(variant & 32), full=True)
+    flip = (variant // 8) % 4
+    if not flip:
+        return construct(puzzle, grid, deadline, upper_bound=bound, **options)
+
+    # Move the goal blank to the chosen corner before reflecting the board.
+    # The inverse of this short path restores the true goal after construction.
+    target = [*range(1, grid.n), 0]
+    return_moves = []
+    blank = grid.n - 1
+    for axis, stride, count in ((1, grid.cols, grid.rows - 1), (2, 1, grid.cols - 1)):
+        if flip & axis:
+            for _ in range(count):
+                source = blank - stride
+                tile = target[source]
+                return_moves.append((tile, grid.direction[blank][source] ^ 1))
+                target[blank], target[source] = tile, 0
+                blank = source
+
+    cells = tuple((grid.rows - 1 - r if flip & 1 else r) * grid.cols
+                  + (grid.cols - 1 - c if flip & 2 else c)
+                  for r, c in grid.coordinates)
+    labels = [target[i] for i in cells]
+    local = [0] * grid.n
+    for i, tile in enumerate(labels[:-1], 1):
+        local[tile] = i
+    directions = tuple(d ^ bool(flip & (1 << (d // 2))) for d in range(4))
+    costs = tuple(puzzle.costs[d] for d in directions)
+    reflected = replace(puzzle, board=tuple(local[puzzle.board[i]] for i in cells),
+                        k=0, costs=costs)
+    result = construct(reflected, Grid(reflected), deadline, **options)
+    if result is None:
+        return None
+    moves = tuple(tuple((tile, d) for d in directions) for tile in labels)
+    order = tuple(moves[t - 1][d] for t, d in result.order) + tuple(reversed(return_moves))
+    score = grid.k * (grid.n - 1) + result.score - sum(grid.costs[d] for _, d in return_moves)
+    return replace(result, order=order, score=score, upper_bound=bound)
+
+
+def _crop(puzzle, grid, seconds, width, max_nodes, seed):
+    """Keep the already solved top and left margins fixed in one candidate."""
+    wrong = [cell for cell, tile in enumerate(puzzle.board)
+             if tile != (cell + 1) % grid.n]
+    top = min(grid.coordinates[cell][0] for cell in wrong)
+    left = min(grid.coordinates[cell][1] for cell in wrong)
+    rows, cols = grid.rows - top, grid.cols - left
+    if rows * cols > 256 or not (top or left):
+        return None
+    cells = tuple(r * grid.cols + c for r in range(top, grid.rows)
+                  for c in range(left, grid.cols))
+    labels = tuple(i + 1 for i in cells[:-1])
+    index = {tile: i for i, tile in enumerate(labels, 1)}
+    index[0] = 0
+    cropped = replace(puzzle, rows=rows, cols=cols,
+                      board=tuple(index[puzzle.board[i]] for i in cells))
+    if not goal_reachable(cropped.board, Grid(cropped)):
+        return None
+    child = solve_full(cropped, seconds=seconds, width=width, max_nodes=max_nodes, seed=seed)
+    return tuple((labels[tile - 1], d) for tile, d in child.order)
+
+
+def _improve(puzzle, best, method, seconds, proof_seconds, width, max_nodes, seed,
+             stride=1, on_improvement=None):
     started = perf_counter()
     deadline = started + seconds
     grid = Grid(puzzle)
@@ -111,20 +179,33 @@ def _improve(puzzle, best, method, seconds, proof_seconds, width, max_nodes, see
         bound = min(best.upper_bound, candidate.upper_bound)
         if candidate.order is not best.order:
             candidate = _checked(puzzle, candidate.order, bound, candidate.method)
-        best = replace(max((best, candidate), key=_quality), upper_bound=bound)
+        if _quality(candidate) > _quality(best):
+            best = replace(candidate, upper_bound=bound)
+            if on_improvement is not None:
+                on_improvement(best)
+        else:
+            best = replace(best, upper_bound=bound)
 
+    if method == "hybrid" and grid.n > 25 and seconds >= 1:
+        cropped = _crop(puzzle, grid, min(seconds * 0.15, 20), width, max_nodes, seed)
+        if cropped is not None:
+            retain(replace(best, order=cropped, method="crop", expanded=0))
     if seconds and method in ("hybrid", "construct") and grid.n > 9:
         # Try both border orders and vary blank routing and obstacle costs.
         construction_budget = seconds if method == "construct" or grid.n > 256 else seconds * 0.20
         stop = started + construction_budget
-        for i in range(4):
+        variants = 96 // stride if seconds >= 10 else 4
+        for i in range(variants):
             if best.optimal or perf_counter() >= stop:
                 break
-            variant = seed + i + 1
-            guided = 1 + (variant - 1) % 3 if grid.n > 256 else (variant // 2) % 3
-            retain(construct(puzzle, grid, stop, full=True, upper_bound=best.upper_bound,
-                             axis=bool(variant & 1), guided=guided,
-                             detours=variant % 7 != 6, vertical_first=not bool(variant & 2)))
+            variant = seed + i * stride
+            if grid.n > 256 or i >= 4:
+                retain(_construct_variant(puzzle, grid, stop, best.upper_bound, variant))
+            else:
+                legacy = seed + i + 1
+                retain(construct(puzzle, grid, stop, full=True, upper_bound=best.upper_bound,
+                                 axis=bool(legacy & 1), guided=(legacy // 2) % 3,
+                                 detours=legacy % 7 != 6, vertical_first=not bool(legacy & 2)))
     if (seconds and method in ("hybrid", "bridge") and not best.optimal and 9 < grid.n <= 64
             and perf_counter() < deadline):
         stop = deadline if method == "bridge" else started + seconds * 0.55
@@ -133,11 +214,29 @@ def _improve(puzzle, best, method, seconds, proof_seconds, width, max_nodes, see
                           weight=2 + seed % 3, full_incumbent=best))
     if seconds and method == "hybrid" and not best.optimal and 25 < grid.n <= 256:
         stop = started + seconds * 0.75
-        if perf_counter() < stop:
-            retain(goal_beam(puzzle, grid, stop, width=max(width, 120), variant=seed,
-                             full_incumbent=best))
+        rounds = 6 if seconds >= 10 else 1
+        for i in range(rounds):
+            now = perf_counter()
+            if now >= stop or best.optimal:
+                break
+            stage = now + (stop - now) / (rounds - i)
+            prefixes = []
+            retain(goal_beam(puzzle, grid, stage, width=max(width, 120) * (1 + i // 2),
+                             variant=seed + i,
+                             full_incumbent=best, prefixes=prefixes))
+            suffix_stop = min(deadline, stage + seconds * 0.10)
+            for board, paid, trace in reversed(prefixes[-6:]):
+                if perf_counter() >= suffix_stop or best.optimal:
+                    break
+                tail_puzzle = replace(puzzle, board=tuple(board))
+                for axis in (True, False):
+                    tail = construct(tail_puzzle, grid, suffix_stop, axis=axis, full=True,
+                                     guided=1 + seed % 2, lookahead=seed % 2 == 0)
+                    if tail is not None:
+                        retain(replace(tail, order=path(trace) + tail.order, score=tail.score - paid,
+                                       upper_bound=best.upper_bound, method="beam-construct"))
     if (method == "hybrid" and not best.optimal and grid.n > 9
-            and 4 <= len(best.order) <= 500 and grid.n <= 256 and perf_counter() < deadline):
+            and 4 <= len(best.order) <= 2000 and grid.n <= 256 and perf_counter() < deadline):
         stop = deadline if grid.n > 25 else started + seconds * 0.65
         if perf_counter() < stop:
             order = repair(puzzle, best.order, seconds=stop - perf_counter())
@@ -160,7 +259,7 @@ def _improve(puzzle, best, method, seconds, proof_seconds, width, max_nodes, see
 
 
 def solve_full(puzzle, *, method="hybrid", seconds=3.0, proof_seconds=0.0, width=72,
-               max_nodes=170_000, workers=1, seed=0, incumbent=()):
+               max_nodes=170_000, workers=1, seed=0, incumbent=(), on_improvement=None):
     """Require the canonical board and minimize cost within that constraint."""
     if puzzle.order is not None:
         raise ValueError("solve_full requires an absent ORDER; use replay to check submitted moves")
@@ -180,11 +279,10 @@ def solve_full(puzzle, *, method="hybrid", seconds=3.0, proof_seconds=0.0, width
     if min(grid.rows, grid.cols) == 1:
         order = tuple((puzzle.board[i + 1], grid.direction[i][i + 1])
                       for i in range(blank, grid.n - 1))
-        return _checked(puzzle, order, bound, "line")
-    if grid.n - 1 == initial_placed(puzzle.board):
-        return _checked(puzzle, (), bound, "already solved")
-
-    if verified is not None and verified.placed == grid.n - 1:
+        best = _checked(puzzle, order, bound, "line")
+    elif grid.n - 1 == initial_placed(puzzle.board):
+        best = _checked(puzzle, (), bound, "already solved")
+    elif verified is not None and verified.placed == grid.n - 1:
         best = _checked(puzzle, incumbent, bound, "incumbent")
     else:
         first = construct(puzzle, grid, math.inf, full=True, upper_bound=bound,
@@ -192,18 +290,39 @@ def solve_full(puzzle, *, method="hybrid", seconds=3.0, proof_seconds=0.0, width
         if first is None:
             raise RuntimeError("construction failed on a reachable board")
         best = _checked(puzzle, first.order, bound, first.method)
+    if on_improvement is not None:
+        on_improvement(best)
     if best.optimal or not (seconds or proof_seconds):
         return best
+    deadline = perf_counter() + seconds
+    polish_large = method == "hybrid" and grid.n > 256 and seconds >= 15
+    search_seconds = seconds * 0.75 if polish_large else seconds
     if method != "hybrid" or grid.n <= 9 or not seconds or workers == 1:
-        return _improve(puzzle, best, method, seconds, proof_seconds, width, max_nodes, seed)
-
-    with ProcessPoolExecutor(max_workers=workers - 1) as pool:
-        jobs = [pool.submit(_improve, puzzle, best, method, seconds, 0, width, max_nodes, seed + i)
-                for i in range(1, workers)]
-        candidates = [_improve(puzzle, best, method, seconds, proof_seconds, width, max_nodes, seed),
-                      *(job.result() for job in jobs)]
-    best = max(candidates, key=_quality)
-    bound = min(x.upper_bound for x in candidates)
-    if best.score > bound:
-        raise RuntimeError("full-search workers disagree on the cost lower bound")
-    return replace(best, upper_bound=bound, expanded=sum(x.expanded for x in candidates))
+        best = _improve(puzzle, best, method, search_seconds, proof_seconds, width, max_nodes,
+                        seed, on_improvement=on_improvement)
+    else:
+        expanded = 0
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            jobs = [pool.submit(_improve, puzzle, best, method, search_seconds,
+                                proof_seconds if i == 0 else 0, width, max_nodes, seed + i,
+                                workers) for i in range(workers)]
+            for job in as_completed(jobs):
+                candidate = job.result()
+                expanded += candidate.expanded
+                bound = min(best.upper_bound, candidate.upper_bound)
+                improved = _quality(candidate) > _quality(best)
+                best = replace(candidate if improved else best, upper_bound=bound)
+                if best.score > bound:
+                    raise RuntimeError("full-search workers disagree on the cost lower bound")
+                if improved and on_improvement is not None:
+                    on_improvement(best)
+        best = replace(best, expanded=expanded)
+    if polish_large and not best.optimal and perf_counter() < deadline:
+        order = shorten_rectangles(puzzle, best.order, deadline)
+        if order is not best.order:
+            candidate = _checked(puzzle, order, best.upper_bound, "rectangle-repair")
+            if _quality(candidate) > _quality(best):
+                best = replace(candidate, expanded=best.expanded)
+                if on_improvement is not None:
+                    on_improvement(best)
+    return best

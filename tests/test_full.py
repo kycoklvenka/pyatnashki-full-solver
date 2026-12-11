@@ -6,12 +6,16 @@ from random import Random
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from pyatnashki.full import solve_full
+from pyatnashki.checkpoint import directions_to_order
+from pyatnashki.full import _construct_variant, _crop, solve_full
+from pyatnashki.local_route import shorten_rectangles
 from pyatnashki.problem import Puzzle, PuzzleError, parse, replay
+from pyatnashki.search import Grid
 
 
 def all_full_costs(rows, cols, costs, *, target=None):
@@ -117,11 +121,53 @@ class FullTests(unittest.TestCase):
             else:
                 self.fail("swapping tiles 1 and 2 did not change reachability")
 
+    def test_reflected_candidates_preserve_goal_and_directional_price(self):
+        solved = Puzzle(3, 5, (*range(1, 15), 0), k=0, costs=(0, 3, 11, 2))
+        order = directions_to_order(solved, "RDRDLUURDLUR")
+        puzzle = replace(solved, board=replay(solved, order).board)
+        grid = Grid(puzzle)
+        bound = -grid.full_cost_bound(puzzle.board)
+        for variant in (0, 8, 16, 24, 32, 40, 48, 56):
+            candidate = _construct_variant(puzzle, grid, float("inf"), bound, variant)
+            checked = replay(puzzle, candidate.order)
+            self.assertEqual(checked.board, solved.board)
+            self.assertEqual(candidate.score, -checked.cost)
+
+    def test_rectangle_shortening_preserves_the_exact_endpoint(self):
+        puzzle = Puzzle(2, 3, (1, 2, 3, 4, 5, 0), k=0, costs=(0, 3, 8, 1))
+        order = directions_to_order(puzzle, "DRUL" * 7 + "D")
+        earlier = replay(puzzle, order)
+        improved = shorten_rectangles(puzzle, order, perf_counter() + 3)
+        later = replay(puzzle, improved)
+        self.assertEqual(earlier.board, later.board)
+        self.assertLess(later.cost, earlier.cost)
+
+    def test_cropped_route_uses_global_tile_labels(self):
+        solved = Puzzle(7, 9, (*range(1, 63), 0), k=0, costs=(0, 3, 11, 2))
+        shuffled = replay(solved, directions_to_order(solved, "DRDRULDLUR"))
+        puzzle = replace(solved, board=shuffled.board)
+        order = _crop(puzzle, Grid(puzzle), 0.1, 72, 170_000, 0)
+        self.assertEqual(replay(puzzle, order).board, solved.board)
+
+    def test_announced_incumbents_never_increase_in_price(self):
+        puzzle = Puzzle(2, 3, (1, 2, 0, 5, 3, 4), k=0, costs=(0, 9, 1, 6))
+        checkpoints = []
+        result = solve_full(puzzle, on_improvement=checkpoints.append)
+        costs = []
+        for checkpoint in checkpoints:
+            checked = replay(puzzle, checkpoint.order)
+            self.assertEqual(checked.placed, 5)
+            costs.append(checked.cost)
+        self.assertGreater(len(costs), 1)
+        self.assertEqual(costs, sorted(costs, reverse=True))
+        self.assertEqual(costs[-1], -result.score)
+
     def test_cli_partial_order_and_full_roundtrip(self):
         raw = "DATA\nSIZE 2 3\n1 2 3\n= 4 5\n/\nSCORE\n0 /\nCOST\n3 1 2 1 /\nORDER\n/\n"
         with tempfile.TemporaryDirectory() as work:
             src = Path(work) / "in.txt"
             out = Path(work) / "out.txt"
+            checkpoint = Path(work) / "checkpoint.txt"
             src.write_text(raw)
             cli = [sys.executable, str(ROOT / "solver.py")]
             rejected = subprocess.run([*cli, str(src), "--full", "-o", str(out)], capture_output=True)
@@ -129,9 +175,10 @@ class FullTests(unittest.TestCase):
             self.assertIn(b"ORDER_INCOMPLETE", rejected.stderr)
             self.assertFalse(out.exists())
             solve = subprocess.run([*cli, str(src), "--full", "--improve", "--seconds", "0",
-                                    "-o", str(out)], capture_output=True)
+                                    "--checkpoint", str(checkpoint), "-o", str(out)], capture_output=True)
             self.assertEqual(solve.returncode, 0, solve.stderr)
             self.assertIn(b"-- COST_LOWER_BOUND 4", out.read_bytes())
+            self.assertEqual(checkpoint.read_bytes(), out.read_bytes())
             puzzle = parse(out.read_bytes())
             self.assertEqual(replay(puzzle, puzzle.order).cost, 4)
             checked = subprocess.run([*cli, str(out), "--full"], capture_output=True)

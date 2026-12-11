@@ -45,6 +45,28 @@ def _checked(puzzle, order, bound, method):
     return Solution(order, result.score, bound, "verified full route", method)
 
 
+def _direct_chain(puzzle, grid):
+    """Recognize any simple blank path from the goal, in linear time.
+
+    A tile adjacent to its own empty target can be placed in one slide.
+    Every accepted slide pays exactly its directed Manhattan contribution.
+    A disconnected cycle leaves wrong tiles, so reaching the corner alone
+    does not establish a solution.
+    """
+    hole = puzzle.board.index(0)
+    remaining = grid.n - 1 - initial_placed(puzzle.board)
+    order = []
+    while hole != grid.n - 1:
+        for cell, direction in grid.edges[hole]:
+            if puzzle.board[cell] == hole + 1:
+                order.append((hole + 1, direction))
+                hole = cell
+                break
+        else:
+            return None
+    return tuple(order) if len(order) == remaining else None
+
+
 def _astar(puzzle, grid, incumbent, deadline, max_nodes):
     """A* with directed prices and a lower bound for the canonical goal only."""
     root = bytes(puzzle.board) if grid.n <= 256 else puzzle.board
@@ -142,10 +164,12 @@ def _construct_variant(puzzle, grid, deadline, bound, variant):
     return replace(result, order=order, score=score, upper_bound=bound)
 
 
-def _crop(puzzle, grid, seconds, width, max_nodes, seed):
+def _active_corner(puzzle, grid):
     """Keep the already solved top and left margins fixed in one candidate."""
     wrong = [cell for cell, tile in enumerate(puzzle.board)
              if tile != (cell + 1) % grid.n]
+    if not wrong:
+        return None
     top = min(grid.coordinates[cell][0] for cell in wrong)
     left = min(grid.coordinates[cell][1] for cell in wrong)
     rows, cols = grid.rows - top, grid.cols - left
@@ -160,6 +184,14 @@ def _crop(puzzle, grid, seconds, width, max_nodes, seed):
                       board=tuple(index[puzzle.board[i]] for i in cells))
     if not goal_reachable(cropped.board, Grid(cropped)):
         return None
+    return cropped, labels
+
+
+def _crop(puzzle, grid, seconds, width, max_nodes, seed):
+    area = _active_corner(puzzle, grid)
+    if area is None:
+        return None
+    cropped, labels = area
     child = solve_full(cropped, seconds=seconds, width=width, max_nodes=max_nodes, seed=seed)
     return tuple((labels[tile - 1], d) for tile, d in child.order)
 
@@ -259,7 +291,8 @@ def _improve(puzzle, best, method, seconds, proof_seconds, width, max_nodes, see
 
 
 def solve_full(puzzle, *, method="hybrid", seconds=3.0, proof_seconds=0.0, width=72,
-               max_nodes=170_000, workers=1, seed=0, incumbent=(), on_improvement=None):
+               max_nodes=170_000, workers=1, seed=0, incumbent=(), on_improvement=None,
+               turbo=False):
     """Require the canonical board and minimize cost within that constraint."""
     if puzzle.order is not None:
         raise ValueError("solve_full requires an absent ORDER; use replay to check submitted moves")
@@ -282,6 +315,8 @@ def solve_full(puzzle, *, method="hybrid", seconds=3.0, proof_seconds=0.0, width
         best = _checked(puzzle, order, bound, "line")
     elif grid.n - 1 == initial_placed(puzzle.board):
         best = _checked(puzzle, (), bound, "already solved")
+    elif grid.n > 9 and (direct := _direct_chain(puzzle, grid)) is not None:
+        best = _checked(puzzle, direct, bound, "direct-chain")
     elif verified is not None and verified.placed == grid.n - 1:
         best = _checked(puzzle, incumbent, bound, "incumbent")
     else:
@@ -295,8 +330,26 @@ def solve_full(puzzle, *, method="hybrid", seconds=3.0, proof_seconds=0.0, width
     if best.optimal or not (seconds or proof_seconds):
         return best
     deadline = perf_counter() + seconds
+    native_polish = False
+    if turbo and method == "hybrid" and grid.n > 9 and seconds >= 1:
+        from .turbo import accelerate
+        share = 0.55 if grid.n <= 25 else 0.80
+        area = _active_corner(puzzle, grid) if grid.n > 256 else None
+        cropped = area[0] if area is not None and min(area[0].rows, area[0].cols) >= 2 else None
+        best = accelerate(puzzle, best, deadline - seconds * (1 - share),
+                          workers, seed, on_improvement, cropped=cropped)
+        if best.optimal:
+            return replace(best, reason="minimum full-goal cost proven")
+        seconds = max(0, deadline - perf_counter())
+        # Avoid serializing millions of moves for a Python variant that
+        # cannot finish in the remaining time. Keep extra proof time intact.
+        if grid.n > 256 and best.method == "native-layers" and len(best.order) > 10000:
+            seconds = 0
+            native_polish = True
     polish_large = method == "hybrid" and grid.n > 256 and seconds >= 15
     search_seconds = seconds * 0.75 if polish_large else seconds
+    if native_polish and not proof_seconds:
+        return _polish_large(puzzle, best, deadline, on_improvement)
     if method != "hybrid" or grid.n <= 9 or not seconds or workers == 1:
         best = _improve(puzzle, best, method, search_seconds, proof_seconds, width, max_nodes,
                         seed, on_improvement=on_improvement)
@@ -317,7 +370,13 @@ def solve_full(puzzle, *, method="hybrid", seconds=3.0, proof_seconds=0.0, width
                 if improved and on_improvement is not None:
                     on_improvement(best)
         best = replace(best, expanded=expanded)
-    if polish_large and not best.optimal and perf_counter() < deadline:
+    if polish_large or native_polish:
+        return _polish_large(puzzle, best, deadline, on_improvement)
+    return best
+
+
+def _polish_large(puzzle, best, deadline, on_improvement):
+    if not best.optimal and perf_counter() < deadline:
         order = shorten_rectangles(puzzle, best.order, deadline)
         if order is not best.order:
             candidate = _checked(puzzle, order, best.upper_bound, "rectangle-repair")

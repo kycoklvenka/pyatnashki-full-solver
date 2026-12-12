@@ -78,6 +78,62 @@ struct Layers {
         return sum;
     }
 
+    // Monotone only on the longer axis. Each transverse line gets
+    // two independent scans from the incoming costs. Recording the
+    // entry point instead of a neighbor avoids cyclic backpointers even
+    // if some tiles have negative loss. The board is at most 100x100.
+    static constexpr int extra=6;
+    Path sweep(int target) {
+        const int start=pos[0];
+        bool vertical=abs(g.row[target]-g.row[start])>=abs(g.col[target]-g.col[start]);
+        int gap=vertical?g.row[target]-g.row[start]:g.col[target]-g.col[start];
+        int side=vertical?1:g.cols, advance=vertical?g.cols:1;
+        if(gap<0) advance=-advance;
+        int a=vertical?g.col[start]:g.row[start];
+        int c=vertical?g.col[target]:g.row[target];
+        int left=max(0,min(a,c)-extra);
+        int right=min((vertical?g.cols:g.rows)-1,max(a,c)+extra);
+        int score[100];
+        for(int i=0;i<=abs(gap);i++) {
+            int base=start+i*advance-a*side;
+            for(int j=left;j<=right;j++) {
+                int cell=base+j*side;
+                int value=INF;
+                if(!fixed[cell]) {
+                    if(!i) { if(j==a) value=0; }
+                    else if(dp[cell-advance]!=INF) value=dp[cell-advance]+loss(cell-advance,cell);
+                }
+                score[j]=value;
+            }
+            int value=INF,from=-1;
+            for(int j=left;j<=right;j++) {
+                int v=base+j*side;
+                if(value!=INF && !fixed[v] && v!=start) value+=loss(v-side,v);
+                else value=INF;
+                if(score[j]<=value) {value=score[j];from=j;}
+                dp[v]=value;parent[v]=base+from*side;
+            }
+            value=INF;
+            for(int j=right;j>=left;j--) {
+                int v=base+j*side;
+                if(value!=INF && !fixed[v] && v!=start) value+=loss(v+side,v);
+                else value=INF;
+                if(score[j]<=value) {value=score[j];from=j;}
+                if(value<dp[v]) {dp[v]=value;parent[v]=base+from*side;}
+            }
+        }
+        if(dp[target]==INF) return {};
+        Path result;
+        for(int cell=target;;cell-=advance) {
+            int src=parent[cell];
+            while(cell!=src) {result.push_back(cell);cell+=cell<src?side:-side;}
+            if(cell==start) break;
+            result.push_back(cell);
+        }
+        reverse(result.begin(),result.end());
+        return result;
+    }
+
     Path trace(int goal) {
         Path path;
         for(int q=goal;q!=pos[0];q=parent[q]) path.push_back(q);
@@ -110,6 +166,10 @@ struct Layers {
                     check({g.edge[p][d],g.edge[mid][d],g.edge[target][d],target});
             }
             if(value<INF) return best;
+        }
+        if(width && abs(dr)+abs(dc)>=5) {
+            auto path=sweep(target);
+            if(!path.empty()) return path;
         }
         dp[p]=0;
         for(int i=0;i<=abs(dr);i++) for(int j=0;j<=abs(dc);j++) {
@@ -173,7 +233,139 @@ struct Layers {
         return value;
     }
 
+    // Keep a small beam of entire trajectories for ONE selected tile.
+    // The rest of the board is shared. Only the current prefix is replayed
+    // and reversed during evaluation. No guesses are committed until the
+    // whole trajectory reaches the requested tile position.
+    static constexpr int radiusLimit=4;
+    int width=0, radius=0;
+    struct Line {
+        Path path;
+        int tile, score;
+    };
+    struct Offer {
+        int src, p, q, score, estimate;
+        // A straight detour needs at most 2*r+2 steps, a turn 4*r-2.
+        int trail[4*radiusLimit], len;
+    };
+    vector<Line> lines, staging;
+    vector<Offer> choices;
+
+    // The blank is at hole. Reach q around p, either along a flank
+    // (straight push) or within the quadrant between hole and q (turn).
+    // Both families are simple paths so no visited cell is charged twice.
+    void detours(int j,int q,int goal) {
+        const auto &cur=lines[j];
+        int p=cur.tile, hole=cur.path.back();
+        int before=g.axis(hole,p), axis=g.axis(p,q);
+        int x=abs(g.row[q]-g.row[goal]), y=abs(g.col[q]-g.col[goal]);
+        int repeat=max(0,x-y-axis)*g.weight[1]+max(0,y-x-1+axis)*g.weight[0];
+        // For a completed monotone trajectory, the sum of axis charges of
+        // the pushes is constant. Use the same residual as future().
+        int base=cur.score-10*(g.weight[before]+g.weight[axis]);
+        Offer a{j,p,q,0,0,{},0};
+        auto add=[&]() {
+            int prev=hole;
+            a.score=base;
+            for(int i=0;i<a.len;i++) {
+                int v=a.trail[i];
+                if(fixed[v]) return;
+                a.score+=loss(prev,v);
+                prev=v;
+            }
+            a.estimate=a.score+20*repeat;
+            if(!choices.empty() && choices.back().src==j && choices.back().q==q) {
+                if(a.score<choices.back().score) choices.back()=a;
+            } else choices.push_back(a);
+        };
+        if(before!=axis) {
+            int forward=q-p, back=hole-p;
+            int d1=2*axis+(forward<0), d2=2*before+(back<0);
+            int h=hole;
+            for(int l=1;l<=radius && h>=0;l++,h=g.edge[h][d2]) {
+                int v=q;
+                for(int r=1;r<=radius && v>=0;r++,v=g.edge[v][d1]) {
+                    a.len=0;
+                    for(int m=2;m<=l;m++) a.trail[a.len++]=p+m*back;
+                    for(int m=1;m<=r;m++) a.trail[a.len++]=h+m*forward;
+                    for(int m=l-1;m>=0;m--) a.trail[a.len++]=v+m*back;
+                    for(int m=r-1;m>0;m--) a.trail[a.len++]=p+m*forward;
+                    add();
+                }
+            }
+        } else {
+            for(int d:{axis?0:2,axis?1:3}) {
+                int len=0,cell=hole;
+                while(len<radius && (cell=g.edge[cell][d])>=0) ++len;
+                int delta=g.edge[hole][d]-hole;
+                for(int l=1;l<=len;l++) for(int r=1;r<=len;r++) {
+                    a.len=0;
+                    for(int m=1;m<=l;m++) a.trail[a.len++]=hole+m*delta;
+                    for(int m=l;m!=r;m+=l<r?1:-1) a.trail[a.len++]=p+m*delta;
+                    a.trail[a.len++]=p+r*delta;
+                    for(int m=r;m>=0;m--) a.trail[a.len++]=q+m*delta;
+                    add();
+                }
+            }
+        }
+    }
+
+    bool plan(int t,int goal) {
+        int origin=pos[t], z=pos[0], rem=g.dist(origin,goal);
+        if(!rem) return true;
+        lines.resize(width);
+        staging.resize(width);
+        fixed[origin]=true;
+        int n=0;
+        for(int q:g.edge[origin]) {
+            if(q<0 || fixed[q] || g.dist(q,goal)>=rem) continue;
+            auto path=walk(q);
+            if(path.empty() && q!=z) continue;
+            int cost=rank(path)-10*g.weight[g.axis(origin,q)];
+            path.push_back(origin);
+            lines[n++]={move(path),q,cost};
+        }
+        fixed[origin]=false;
+        for(int k=1;k<rem && n;k++) {
+            choices.clear();
+            for(int j=0;j<n;j++) {
+                const auto &cur=lines[j];
+                int last=z;
+                for(int v:cur.path) {swap(b[last],b[v]);last=v;}
+                for(int q:g.edge[cur.tile])
+                    if(q>=0 && !fixed[q] && g.dist(q,goal)<rem-k) detours(j,q,goal);
+                for(int i=int(cur.path.size())-1;i>=0;i--)
+                    swap(b[cur.path[i]],b[i?cur.path[i-1]:z]);
+            }
+            sort(choices.begin(),choices.end(),[](const Offer &a,const Offer &b){
+                return a.estimate<b.estimate;
+            });
+            n=0;
+            for(const auto &a:choices) {
+                // Approximate dominance: same new tile and hole positions.
+                // The collateral tiles may differ, so this is not exact.
+                bool skip=false;
+                for(int j=0;j<n;j++)
+                    if(staging[j].tile==a.q && staging[j].path.back()==a.p) skip=true;
+                if(skip) continue;
+                auto &u=staging[n++];
+                u.tile=a.q;u.score=a.score;
+                u.path=lines[a.src].path;
+                u.path.insert(u.path.end(),a.trail,a.trail+a.len);
+                u.path.push_back(a.p);
+                if(n==width) break;
+            }
+            lines.swap(staging);
+        }
+        if(!n) return false;
+        int best=0;
+        for(int i=1;i<n;i++) if(lines[i].score<lines[best].score) best=i;
+        follow(lines[best].path);
+        return true;
+    }
+
     bool put(int t,int goal) {
+        if(width && plan(t,goal)) return true;
         // A turn costs two blank steps, a repeated push needs two more
         // perpendicular steps. Reserve for repeats still forced after q.
         while(pos[t]!=goal) {
@@ -325,15 +517,17 @@ struct Search {
     }
 
     void layers(int depth, int guide, int balance, int side, double ratio,
-                const string &prefix="") {
+                const string &prefix="",int width=0,int radius=0) {
         Layers s(g,guide,balance,deadline);
         s.depth=depth;
+        s.width=width;
+        s.radius=radius;
         if(s.solve(side,ratio)) {
             consider(prefix+s.route);
         }
     }
 
-    void beam(int width,int separation,int finish,int seed,Clock::time_point stop) {
+    void beam(int width,int separation,int finish,int seed,Clock::time_point stop,bool local=false) {
         vector<Node> current(width), next(width);
         auto &root=current[0];
         root.b.assign(g.start.begin(),g.start.end());
@@ -391,6 +585,7 @@ struct Search {
                     int price=g.weight[d/2];
                     int64_t h=state.h+(g.dist(l,p)-g.dist(l,q))*price;
                     int64_t paid=state.paid+price;
+                    if(local && paid+h>=cost) continue;
                     int64_t merit=100*h+int64_t(unit)*(separation*isolated+finish*wrong)
                                  + (g.weight[0]==g.weight[1]?0:25*paid);
                     if(wrong==1) {
@@ -425,11 +620,61 @@ struct Search {
             }
             current.swap(next);
         }
-        if(!prefix.route.empty() && Clock::now()<stop) {
+        if(!local && !prefix.route.empty() && Clock::now()<stop) {
             auto original=g.start;
             g.start.assign(prefix.b.begin(),prefix.b.end());
             layers(1,10,5,2,1.0,prefix.route);
             g.start.swap(original);
+        }
+    }
+
+    // Solve short, overlapping portions of the current route as independent
+    // subproblems. The goal hole may be anywhere inside the visited box.
+    // Label each other tile by its endpoint index+1 and undo the old moves
+    // to obtain the exact starting permutation without copying a big board.
+    void improve(unsigned seed,Clock::time_point stop) {
+        mt19937 rng(seed);
+        int start=find(g.start.begin(),g.start.end(),0)-g.start.begin();
+        auto direction=[](char code){return int(find(codes,codes+4,code)-codes);};
+        while(Clock::now()<stop && best.size()>=24) {
+            int length=min(int(best.size()),40+int(rng()%151));
+            int left=rng()%(best.size()-length+1);
+            int right=left+length;
+            int z=start;
+            for(int i=0;i<left;i++) z=g.edge[z][direction(best[i])];
+            int x=g.row[z], y=g.col[z], a=x,b=y;
+            int limit=0;
+            for(int i=left;i<right;i++) {
+                int d=direction(best[i]);
+                z=g.edge[z][d];
+                x=min(x,g.row[z]); y=min(y,g.col[z]);
+                a=max(a,g.row[z]); b=max(b,g.col[z]);
+                limit+=g.weight[d/2];
+            }
+            Board box(a-x+1,b-y+1,g.weight[0],g.weight[1]);
+            for(int i=0;i<box.n;i++) box.start[i]=i+1;
+            int hole=(g.row[z]-x)*box.cols+g.col[z]-y;
+            box.start[hole]=0;
+            for(int i=right-1;i>=left;--i) {
+                int q=box.edge[hole][direction(best[i])^1];
+                swap(box.start[hole],box.start[q]);
+                hole=q;
+            }
+            int h=0;
+            for(int i=0;i<box.n;i++) if(int t=box.start[i])
+                h+=abs(box.row[t-1]-box.row[i])*box.weight[0]+abs(box.col[t-1]-box.col[i])*box.weight[1];
+            if(h==limit) continue;
+            Search s{box,stop,{}};
+            s.cost=limit;
+            if(h) {
+                unsigned localSeed=rng();
+                int finish=rng()%3*15, separation=rng()%3*240, width=64+(rng()%3)*96;
+                s.beam(width,separation,finish,localSeed,stop,true);
+            } else s.cost=0;
+            if(s.cost<limit) {
+                best.replace(left,length,s.best);
+                cost+=s.cost-limit;
+            }
         }
     }
 
@@ -444,14 +689,51 @@ struct Search {
         // Keep a fast first answer, then spend time on deeper rollouts.
         layers(0,12,5,2,1.);
         if(useBeam) {
+            // On dense small boards a full-board beam may spend the
+            // budget refining a weak prefix. Supply a few complete tile
+            // trajectories as alternative starting routes for repair.
+            if(!sparse) {
+                for(int side:{2,0,1}) for(int radius:{2,3,4}) {
+                    if(Clock::now()>=deadline) return;
+                    layers(0,11,5,side,1.,"",8,radius);
+                }
+            }
             int widths[]={256,128,512,96,384,768,1024,192};
             int penalty[]={600,1000,500,700,400,900,300,1200};
-            auto stop=Clock::now()+(deadline-Clock::now())*9/10;
+            auto now=Clock::now();
+            auto stop=now+(deadline-now)*(sparse?6:5)/10;
             for(int i=0;i<60 && Clock::now()<stop;i++) {
                 unsigned k=i+seed;
                 int width=widths[k%8];
                 if(!sparse) width*=2;
                 beam(width,sparse?penalty[k%8]:0,i<2?0:int(k%4)*15,seed+i/2,stop);
+            }
+            if(best.size()>=24 && best.size()<=6000) improve(seed+111,deadline);
+        } else {
+            // Complete a modest beam first, then vary trajectory width,
+            // detour radius and the relative penalties for collateral moves.
+            // With a nearly free long axis, a transverse move can
+            // dominate a whole row of progress. Try weaker distance
+            // guidance before the general portfolio.
+            if((3*g.rows<g.cols && g.weight[0]>5*g.weight[1]) ||
+               (3*g.cols<g.rows && g.weight[1]>5*g.weight[0])) {
+                layers(0,2,6,2,1.,"",5,4);
+                layers(0,3,7,2,1.,"",5,2);
+            }
+            mt19937 rng(seed);
+            for(int i=0;i<80 && Clock::now()<deadline;i++) {
+                int side=i<2?2:rng()%3;
+                int guide=i<2?11:8+rng()%6;
+                int balance=i<2?5:3+rng()%4;
+                int radius=i==0?2:i==1?4:2+rng()%3;
+                int width=i==0?6:i==1?8:6+rng()%11;
+                double ratio=i<2?1.:0.78+0.005*(rng()%90);
+                if(seed && i<2) {
+                    guide=9+rng()%4;
+                    balance=3+rng()%4;
+                    if(i==0) radius=3;
+                }
+                layers(0,guide,balance,side,ratio,"",width,radius);
             }
         }
         mt19937 random(seed);
@@ -482,4 +764,5 @@ int main() {
     Search search{g,end,{}};
     search.run(seed);
     cout<<search.best<<'\n';
+    return 0;
 }

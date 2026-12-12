@@ -25,6 +25,24 @@ def fields(public_dir):
             yield Case(name, parse(data, strict=True))
 
 
+def additional_fields():
+    """Follow-up permutations, including a separate group of six retests."""
+    for group, seed, specs in (
+        ("fresh", 1268320, (
+            (24, 42, (0, 3, 7, 0)), (36, 36, (1, 1, 1, 1)),
+            (62, 41, (1, 7, 2, 4)), (9, 94, (7, 0, 0, 0)),
+            (100, 100, (2, 6, 9, 3)), (96, 100, (1, 1, 1, 1)),
+        )),
+        ("holdout", 3812251, (
+            (94, 8, (0, 0, 2, 7)), (7, 100, (8, 1, 0, 0)),
+            (10, 10, (1, 1, 1, 1)), (14, 14, (1, 4, 2, 2)),
+            (28, 57, (1, 2, 0, 7)), (59, 66, (3, 8, 5, 1)),
+        )),
+    ):
+        for i, (rows, cols, costs) in enumerate(specs):
+            yield Case(f"{group}-{rows}x{cols}-{i}", permuted(rows, cols, costs, seed+i))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
@@ -32,10 +50,12 @@ def main():
     parser.add_argument("--public-dir", type=Path, help="optional tests directory from juzoou/p15")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent boards, one worker per board")
     parser.add_argument("--turbo", action="store_true")
+    parser.add_argument("--additional", action="store_true", help="run the 12 extra permutations only")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    selected = sorted(fields(args.public_dir), key=lambda x: -len(x.puzzle.board))
+    inputs = additional_fields() if args.additional else fields(args.public_dir)
+    selected = sorted(inputs, key=lambda x: -len(x.puzzle.board))
     args.out.mkdir(exist_ok=False, parents=True)
     for folder in ("inputs", "orders", "logs"):
         (args.out / folder).mkdir()

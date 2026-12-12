@@ -1,5 +1,9 @@
 # Передача работы
 
+## 2026-12-12 — полные траектории и локальная замена
+
+Публичная база `12b7061` из PR №3. Код `5dc1a43d09627f513c4e2d8d70d886a36341324a` в `codex/frontier-improvements`. Изменения в `scripts/native/layers.cpp`, тесты в `tests/test_frontier.py`, дополнительная выборка в `scripts/benchmark_turbo.py`. Команда запуска и проверка указаны в [README](../README.md). [TEST-20261212-02](TEST_RESULTS.md) · [Результаты](FRONTIER.md) · [ISSUE-20261212-02](KNOWN_ISSUES.md) · [TASK-20261212-02](BACKLOG.md).
+
 ## 2026-12-12 — нативный поиск
 
 Ветка `codex/terrain-search` продолжает `b12148f`. Запуск из корня проекта `python3 solver.py input.txt --full --turbo --seconds 1080 --workers 4 --checkpoint best.txt -o result.txt`. Сверка `python3 solver.py result.txt --full -o verified.txt`. Добавьте `--improve`, если вход уже содержит маршрут. Точный пороговый поиск, генерация кандидатов и тестовый запуск описаны в [TURBO](TURBO.md). Следующая проверка — TASK-20261212-01. Риск — ISSUE-20261212-01.
